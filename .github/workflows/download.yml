@@ -24,6 +24,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Check out downloader scripts
+        uses: actions/checkout@v4
+
       - name: Install yt-dlp and ffmpeg
         run: |
           python -m pip install --upgrade yt-dlp
@@ -31,106 +34,12 @@ jobs:
           sudo apt-get install -y ffmpeg
 
       - name: Download and validate media
-        shell: bash
         env:
           DIRECT_URL: ${{ secrets.DIRECT_URL }}
           VIDEO_URL_INPUT: ${{ inputs.url }}
           QUALITY: ${{ inputs.quality }}
           USER_AGENT: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36
-        run: |
-          set -euo pipefail
-          case "$QUALITY" in
-            480|360) ;;
-            *) echo 'Quality must be 480 or 360.' >&2; exit 2 ;;
-          esac
-          mkdir -p output
-          if [[ -n "$DIRECT_URL" ]]; then
-            python - <<'PY'
-          import os
-          import re
-          import subprocess
-          import sys
-          import tempfile
-          from pathlib import Path
-          from urllib.parse import urlparse
-
-          direct = os.environ['DIRECT_URL']
-          parsed = urlparse(direct)
-          if parsed.scheme != 'https' or not (parsed.hostname or '').endswith('.googlevideo.com'):
-              raise SystemExit('DIRECT_URL must be an HTTPS googlevideo stream URL.')
-          ua = os.environ['USER_AGENT']
-          def curl_quote(value):
-              return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('\r', '').replace('\n', '') + '"'
-          config = '\n'.join([
-              f'url = {curl_quote(direct)}',
-              'location',
-              'fail',
-              'silent',
-              'show-error',
-              'header = "Referer: https://www.youtube.com/"',
-              f'user-agent = {curl_quote(ua)}',
-              'max-time = 900',
-              f'output = {curl_quote("output/lesson-01.mp4")}',
-              ''
-          ])
-          fd, config_path = tempfile.mkstemp(prefix='curl-', suffix='.conf', dir=os.environ.get('RUNNER_TEMP'))
-          os.chmod(config_path, 0o600)
-          try:
-              with os.fdopen(fd, 'w') as f:
-                  f.write(config)
-              result = subprocess.run(['curl', '--config', config_path], capture_output=True, text=True)
-          finally:
-              Path(config_path).unlink(missing_ok=True)
-          if result.returncode:
-              detail = (result.stderr or result.stdout or '').replace(direct, '[redacted direct URL]')
-              detail = re.sub(r'https?://[^\s]+', '[URL redacted]', detail)
-              print(f'curl failed with exit {result.returncode}: {detail[:500]}')
-              sys.exit(result.returncode)
-            PY
-          else
-            python - <<'PY'
-          import os
-          from urllib.parse import urlparse
-          url = os.environ.get('VIDEO_URL_INPUT', '')
-          parsed = urlparse(url)
-          if parsed.scheme != 'https' or parsed.hostname not in {'youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be', 'music.youtube.com'}:
-              raise SystemExit('Provide an HTTPS YouTube URL or set the DIRECT_URL secret.')
-          PY
-            if [[ "$QUALITY" == '480' ]]; then
-              FORMAT='bv*[height=480][vcodec^=avc1]+ba[acodec^=mp4a]/b[height=480][vcodec^=avc1][acodec^=mp4a]/bv*[height=360][vcodec^=avc1]+ba[acodec^=mp4a]/b[height=360][vcodec^=avc1][acodec^=mp4a]'
-            else
-              FORMAT='bv*[height=360][vcodec^=avc1]+ba[acodec^=mp4a]/b[height=360][vcodec^=avc1][acodec^=mp4a]'
-            fi
-            yt-dlp \
-              --js-runtimes node \
-              --format "$FORMAT" \
-              --format-sort-force \
-              --format-sort '+filesize' \
-              --merge-output-format mp4 \
-              --output 'output/lesson-01.%(ext)s' \
-              "$VIDEO_URL_INPUT"
-          fi
-          test -s output/lesson-01.mp4
-          ffprobe -v error \
-            -show_entries stream=codec_type,codec_name,width,height \
-            -show_entries format=duration \
-            -of json output/lesson-01.mp4 > output/probe.json
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          probe = json.loads(Path('output/probe.json').read_text())
-          streams = probe.get('streams', [])
-          video = next((s for s in streams if s.get('codec_type') == 'video'), None)
-          audio = next((s for s in streams if s.get('codec_type') == 'audio'), None)
-          if not video or video.get('codec_name') != 'h264':
-              raise SystemExit('Expected an H.264 video stream.')
-          if not audio or audio.get('codec_name') != 'aac':
-              raise SystemExit('Expected an AAC audio stream.')
-          if int(video.get('height', 0)) > int(os.environ['QUALITY']):
-              raise SystemExit('Downloaded resolution exceeds the selected maximum.')
-          print(f"Verified: {video.get('width')}x{video.get('height')}, {probe.get('format', {}).get('duration')} seconds, H.264 + AAC")
-          PY
+        run: python scripts/download.py
 
       - name: Upload temporary artifact
         uses: actions/upload-artifact@v4
