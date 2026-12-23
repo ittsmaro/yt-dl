@@ -1,0 +1,94 @@
+name: Download video with yt-dlp
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: YouTube video URL
+        required: true
+        type: string
+      quality:
+        description: Maximum resolution (uses 360p if 480p is unavailable)
+        required: true
+        default: '480'
+        type: choice
+        options:
+          - '480'
+          - '360'
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install yt-dlp and ffmpeg
+        run: |
+          python -m pip install --upgrade yt-dlp
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg
+
+      - name: Download and validate media
+        shell: bash
+        env:
+          VIDEO_URL: ${{ inputs.url }}
+          QUALITY: ${{ inputs.quality }}
+        run: |
+          set -euo pipefail
+          case "$QUALITY" in
+            480|360) ;;
+            *) echo 'Quality must be 480 or 360.' >&2; exit 2 ;;
+          esac
+          python - <<'PY'
+          import os
+          from urllib.parse import urlparse
+          url = urlparse(os.environ['VIDEO_URL'])
+          if url.scheme != 'https' or url.hostname not in {'youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be', 'music.youtube.com'}:
+              raise SystemExit('Input must be an HTTPS YouTube URL.')
+          PY
+
+          mkdir -p output
+          if [[ "$QUALITY" == '480' ]]; then
+            FORMAT='bv*[height=480][vcodec^=avc1]+ba[acodec^=mp4a]/b[height=480][vcodec^=avc1][acodec^=mp4a]/bv*[height=360][vcodec^=avc1]+ba[acodec^=mp4a]/b[height=360][vcodec^=avc1][acodec^=mp4a]'
+          else
+            FORMAT='bv*[height=360][vcodec^=avc1]+ba[acodec^=mp4a]/b[height=360][vcodec^=avc1][acodec^=mp4a]'
+          fi
+          yt-dlp \
+            --js-runtimes node \
+            --format "$FORMAT" \
+            --format-sort-force \
+            --format-sort '+filesize' \
+            --merge-output-format mp4 \
+            --output 'output/lesson-01.%(ext)s' \
+            "$VIDEO_URL"
+          test -s output/lesson-01.mp4
+          ffprobe -v error \
+            -show_entries stream=codec_type,codec_name,width,height \
+            -show_entries format=duration \
+            -of json output/lesson-01.mp4 > output/probe.json
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          probe = json.loads(Path('output/probe.json').read_text())
+          streams = probe.get('streams', [])
+          video = next((s for s in streams if s.get('codec_type') == 'video'), None)
+          audio = next((s for s in streams if s.get('codec_type') == 'audio'), None)
+          if not video or video.get('codec_name') != 'h264':
+              raise SystemExit('Expected an H.264 video stream.')
+          if not audio or audio.get('codec_name') != 'aac':
+              raise SystemExit('Expected an AAC audio stream.')
+          if int(video.get('height', 0)) > int(os.environ['QUALITY']):
+              raise SystemExit('Downloaded resolution exceeds the selected maximum.')
+          print(f"Verified: {video.get('width')}x{video.get('height')}, {probe.get('format', {}).get('duration')} seconds, H.264 + AAC")
+          PY
+
+      - name: Upload temporary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lesson-01-${{ github.run_id }}
+          path: output/lesson-01.mp4
+          retention-days: 1
+          if-no-files-found: error
